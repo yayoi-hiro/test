@@ -3,20 +3,25 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ApiCaller
 {
-
-
     public class LogMonitor : IDisposable
     {
         private FileSystemWatcher watcher;
         private string logPath;
         private long lastPosition;
-        private readonly object lockObject = new object();
 
-        private Dictionary<string, Action<string>> targets = new Dictionary<string, Action<string>>();
+        private FileStream currentFile;
+        private string currentFileId;
+
+        private readonly object lockObject = new object();
+        private readonly Dictionary<string, Action<string>> targets = new Dictionary<string, Action<string>>();
+
+        private Timer checkTimer;
+        private bool disposed;
 
         public LogMonitor(string path)
         {
@@ -25,7 +30,10 @@ namespace ApiCaller
 
         public void AddTarget(string text, Action<string> action)
         {
-            targets[text] = action;
+            lock (lockObject)
+            {
+                targets[text] = action;
+            }
         }
 
         public void Start()
@@ -37,64 +45,182 @@ namespace ApiCaller
                     return;
                 }
 
-                lastPosition = File.Exists(logPath) ? new FileInfo(logPath).Length : 0;
-
                 watcher = new FileSystemWatcher();
                 watcher.Path = Path.GetDirectoryName(logPath);
                 watcher.Filter = Path.GetFileName(logPath);
-                watcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName;
+                watcher.NotifyFilter = NotifyFilters.LastWrite
+                                     | NotifyFilters.Size
+                                     | NotifyFilters.FileName;
 
-                watcher.Created += Watcher_Changed;
                 watcher.Changed += Watcher_Changed;
+                watcher.Created += Watcher_Changed;
+                watcher.Deleted += Watcher_Deleted;
                 watcher.Renamed += Watcher_Renamed;
 
                 watcher.EnableRaisingEvents = true;
+
+                checkTimer = new Timer(CheckFile, null, 1000, 1000);
+
+                // 監視開始時点のファイルを確認
+                CheckFile(null, true);
+            }
+        }
+
+        private void Watcher_Changed(object sender, FileSystemEventArgs e)
+        {
+            ReadNewLines();
+        }
+
+        private void Watcher_Deleted(object sender, FileSystemEventArgs e)
+        {
+            lock (lockObject)
+            {
+                ResetFile();
             }
         }
 
         private void Watcher_Renamed(object sender, RenamedEventArgs e)
         {
-            Watcher_Changed(sender, e);
+            if (string.Equals(e.FullPath, logPath, StringComparison.OrdinalIgnoreCase))
+            {
+                ReadNewLines();
+            }
+            else
+            {
+                lock (lockObject)
+                {
+                    ResetFile();
+                }
+            }
         }
 
-        private void Watcher_Changed(object sender, FileSystemEventArgs e)
+        private void CheckFile(object state)
+        {
+            CheckFile(state, false);
+        }
+
+        private void CheckFile(object state, bool initialize)
         {
             lock (lockObject)
             {
+                if (disposed)
+                {
+                    return;
+                }
+
                 try
                 {
-                    using (FileStream fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    if (!File.Exists(logPath))
                     {
-                        if (fs.Length < lastPosition)
-                        {
-                            lastPosition = 0;
-                        }
+                        ResetFile();
+                        return;
+                    }
 
-                        fs.Seek(lastPosition, SeekOrigin.Begin);
+                    string fileId = GetFileId(logPath);
 
-                        using (StreamReader reader = new StreamReader(fs, Encoding.UTF8, true))
-                        {
-                            string line;
+                    // ファイルが新しくなった場合
+                    if (currentFile == null || currentFileId != fileId)
+                    {
+                        ResetFile();
 
-                            while ((line = reader.ReadLine()) != null)
-                            {
-                                foreach (var target in targets)
-                                {
-                                    if (line.Contains(target.Key))
-                                    {
-                                        target.Value?.Invoke(line);
-                                    }
-                                }
-                            }
+                        currentFile = new FileStream(
+                            logPath,
+                            FileMode.Open,
+                            FileAccess.Read,
+                            FileShare.ReadWrite | FileShare.Delete);
 
-                            lastPosition = fs.Position;
-                        }
+                        currentFileId = fileId;
+
+                        // 初回は既存ログを読み飛ばす
+                        lastPosition = initialize ? currentFile.Length : 0;
                     }
                 }
                 catch (IOException)
                 {
+                    ResetFile();
+                }
+
+                if (!initialize)
+                {
+                    ReadNewLinesInternal();
                 }
             }
+        }
+
+        private string GetFileId(string path)
+        {
+            FileInfo info = new FileInfo(path);
+            return info.CreationTimeUtc.Ticks.ToString() + "_" + info.Length.ToString();
+        }
+
+        private void ReadNewLines()
+        {
+            lock (lockObject)
+            {
+                if (disposed)
+                {
+                    return;
+                }
+
+                CheckFile(null);
+            }
+        }
+
+        private void ReadNewLinesInternal()
+        {
+            if (currentFile == null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (currentFile.Length < lastPosition)
+                {
+                    lastPosition = 0;
+                }
+
+                currentFile.Seek(lastPosition, SeekOrigin.Begin);
+
+                using (StreamReader reader = new StreamReader(
+                    currentFile, Encoding.UTF8, true, 1024, true))
+                {
+                    string line;
+
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        foreach (var target in targets)
+                        {
+                            if (line.Contains(target.Key))
+                            {
+                                target.Value?.Invoke(line);
+                            }
+                        }
+                    }
+
+                    lastPosition = currentFile.Position;
+                }
+            }
+            catch (IOException)
+            {
+                ResetFile();
+            }
+            catch (ObjectDisposedException)
+            {
+                ResetFile();
+            }
+        }
+
+        private void ResetFile()
+        {
+            if (currentFile != null)
+            {
+                currentFile.Dispose();
+                currentFile = null;
+            }
+
+            currentFileId = null;
+            lastPosition = 0;
         }
 
         public void Stop()
@@ -107,12 +233,25 @@ namespace ApiCaller
                     watcher.Dispose();
                     watcher = null;
                 }
+
+                if (checkTimer != null)
+                {
+                    checkTimer.Dispose();
+                    checkTimer = null;
+                }
+
+                ResetFile();
             }
         }
 
         public void Dispose()
         {
             Stop();
+
+            lock (lockObject)
+            {
+                disposed = true;
+            }
         }
     }
 }
