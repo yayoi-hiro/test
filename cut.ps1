@@ -25,3 +25,7 @@ Get-ChildItem $folder -Filter "*.png" | ForEach-Object {
         $src.Dispose()
     }
 }
+
+#="\u"&DEC2HEX((HEX2DEC(MID(A1,1,2))-224)*4096+(HEX2DEC(MID(A1,3,2))-128)*64+HEX2DEC(MID(A1,5,2))-128,4)
+#=UNICHAR((HEX2DEC(MID(A1,1,2))-224)*4096+(HEX2DEC(MID(A1,3,2))-128)*64+HEX2DEC(MID(A1,5,2))-128)
+#=CONCAT(INDIRECT("B"&1&":"&"B"&E1))
